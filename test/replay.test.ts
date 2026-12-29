@@ -42,6 +42,13 @@ describe("detectSource", () => {
   it("throws on an unknown format", () => {
     expect(() => parseTranscript('{"foo":1}\n{"bar":2}')).toThrow(/Claude|Codex/);
   });
+  it("retains valid calls around non-event JSON and torn lines", () => {
+    for (const transcript of [claudeLog, codexLog]) {
+      const lines = transcript.split("\n");
+      lines.splice(1, 0, "null", "[]", "42", '{"type":');
+      expect(parseTranscript(["null", ...lines].join("\n"))).toEqual(parseTranscript(transcript));
+    }
+  });
   it("is overridable", () => {
     expect(detectSource([{ type: "whatever" }])).toBeNull();
   });
@@ -62,6 +69,16 @@ describe("Claude parsing", () => {
 });
 
 describe("Codex parsing", () => {
+  it("keeps valid calls around non-object tool arguments", () => {
+    const malformed = ["exec_command", "shell"].flatMap((name) =>
+      ["null", "[]", "42", "\"text\""].map((args) => JSON.stringify({
+        type: "response_item", payload: { type: "function_call", name, arguments: args },
+      })),
+    );
+    const lines = codexLog.split("\n");
+    lines.splice(2, 0, ...malformed);
+    expect(parseTranscript(lines.join("\n"))).toEqual(parseTranscript(codexLog));
+  });
   const { calls } = parseTranscript(codexLog);
   it("reads exec_command cmd and apply_patch files", () => {
     expect(calls[0].req.command).toBe("git push --force");

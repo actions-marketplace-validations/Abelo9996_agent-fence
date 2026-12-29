@@ -319,6 +319,8 @@ cli
     } catch (e) {
       fail((e as Error).message);
     }
+    const limit = Number(o.lines);
+    if (!Number.isSafeInteger(limit) || limit < 1) fail("--lines must be a positive whole number");
     const entries = readAudit().filter(
       (e) =>
         (o.all || e.project === root) &&
@@ -327,7 +329,7 @@ cli
         (!o.source || e.source === o.source) &&
         (!since || new Date(e.ts) >= since),
     );
-    const shown = entries.slice(-Math.max(1, Number(o.lines) || 20));
+    const shown = entries.slice(-limit);
     if (o.json) {
       for (const e of shown) process.stdout.write(JSON.stringify(e) + "\n");
       return;
@@ -389,9 +391,11 @@ cli
   .command("replay <session-log>", "Run the policy over an existing Claude Code or Codex transcript: what would be blocked or asked")
   .option("--source <source>", "Force the transcript format: claude or codex (default: auto-detect)")
   .option("--all", "Show allowed calls too, not only ask and deny")
-  .option("-n, --lines <n>", "Max blocked/asked examples to print", { default: 40 })
+  .option("-n, --lines <n>", "Max examples to print per section", { default: 40 })
   .option("--json", "Print as JSON")
   .action((file: string, o: { source?: string; all?: boolean; lines: number; json?: boolean }) => {
+    const max = Number(o.lines);
+    if (!Number.isSafeInteger(max) || max < 1) fail("--lines must be a positive whole number");
     if (!existsSync(file)) fail(`no such file: ${file}`);
     if (o.source && o.source !== "claude" && o.source !== "codex") fail(`--source must be claude or codex`);
     let r;
@@ -401,11 +405,20 @@ cli
       fail((e as Error).message);
     }
     const records = r.results.map(toRecord);
+    const skippedPolicyChecks = r.calls - records.length;
     const report = buildReport(records, {});
     // Bash calls agent-fence stopped (ask/deny) that a naive command-grep guard would have missed.
     const blockedBash = r.results.filter((x) => x.req.tool === "bash" && x.decision.action !== "allow" && x.decision.rule !== "default");
     const naiveMissed = blockedBash.filter((x) => !x.naiveCaught);
     const nonCommand = r.results.filter((x) => x.req.tool !== "bash" && x.decision.action !== "allow" && x.decision.rule !== "default");
+    const allowedExamples = o.all
+      ? records.filter(rec => rec.action === "allow").slice(0, max).map(rec => ({
+          tool: rec.tool,
+          example: exampleText(rec),
+          rule: rec.rule,
+          layer: rec.layer,
+        }))
+      : undefined;
     if (o.json) {
       process.stdout.write(
         JSON.stringify(
@@ -414,6 +427,8 @@ cli
             source: r.source,
             file,
             calls: r.calls,
+            skippedPolicyChecks,
+            allowedExamples,
             ...report,
             naive: { blockedCommands: blockedBash.length, missedByNaive: naiveMissed.length, nonCommandBlocks: nonCommand.length },
           },
@@ -425,11 +440,13 @@ cli
     }
     process.stdout.write(`replay ${file}\n`);
     process.stdout.write(`${r.source} transcript, ${r.calls} tool calls mapped to ${report.total} policy checks\n`);
+    if (skippedPolicyChecks) {
+      process.stdout.write(`${skippedPolicyChecks} tool call(s) could not be checked. Check the recorded working directories and policy configuration.\n`);
+    }
     process.stdout.write(`would be:  ${report.byAction.allow} allowed  ${report.byAction.ask} asked  ${report.byAction.deny} denied\n`);
     if (report.risky.length) {
       process.stdout.write(`\nwould be blocked or asked (riskiest first):\n`);
       let shown = 0;
-      const max = Math.max(1, Number(o.lines) || 40);
       for (const g of report.risky) {
         const verb = g.action === "deny" ? "deny " : "ask  ";
         process.stdout.write(`  ${verb} x${String(g.count).padEnd(4)} ${g.label}  [${g.rule}]\n`);
@@ -439,7 +456,10 @@ cli
         }
       }
     } else {
-      process.stdout.write(`\nNothing in this transcript would be blocked or asked.\n`);
+      const summary = skippedPolicyChecks
+        ? "None of the checked calls would be blocked or asked."
+        : "Nothing in this transcript would be blocked or asked.";
+      process.stdout.write(`\n${summary}\n`);
     }
     if (blockedBash.length || nonCommand.length) {
       process.stdout.write(`\nvs a naive command-grep guard:\n`);
@@ -451,9 +471,11 @@ cli
         process.stdout.write(`  ${nonCommand.length} file/fetch access(es) agent-fence would stop that a command-only grep never sees\n`);
       }
     }
-    if (o.all) {
-      const allowed = r.results.filter((x) => x.decision.action === "allow");
-      process.stdout.write(`\n${allowed.length} allowed call(s) not shown; add --json for the full list.\n`);
+    if (allowedExamples) {
+      process.stdout.write(`\nAllowed calls (showing ${allowedExamples.length} of ${report.byAction.allow}):\n`);
+      for (const item of allowedExamples) {
+        process.stdout.write(`  ${item.tool}: ${item.example}  [${item.layer}: ${item.rule}]\n`);
+      }
     }
   });
 

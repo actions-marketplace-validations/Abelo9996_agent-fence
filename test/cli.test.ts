@@ -30,6 +30,46 @@ describe("agent-fence check", () => {
   });
 });
 
+it("keeps the report usable when the audit contains a non-entry JSON line", () => {
+  const { root } = sandbox();
+  const logFile = path.join(root, "mixed-audit.jsonl");
+  const entry = { ts: "2026-12-11T00:00:00Z", source: "check", project: root, cwd: root,
+    tool: "bash", input: "git status", action: "allow", rule: "default", layer: "builtin", reason: "read only" };
+  write(root, "mixed-audit.jsonl", ["null", "{}", JSON.stringify(entry), "{incomplete"].join("\n"));
+  const result = runCli(["report", "--all", "--json"], { cwd: root, env: { AGENT_FENCE_LOG: logFile } });
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ total: 1, byAction: { allow: 1 } });
+});
+
+describe("replay --all", () => {
+  it("includes redacted allowed examples only on request and respects the line limit", () => {
+    const { root } = sandbox({ project: `
+[[rules]]
+id = "allow-status"
+action = "allow"
+command_regex = "^git status"
+reason = "Read-only status"
+` });
+    const file = path.join(root, "session.jsonl");
+    const calls = ["git status --short", "git diff --stat", "git push --force"].map(cmd => ({
+      type: "response_item",
+      payload: { type: "function_call", name: "exec_command", arguments: JSON.stringify({ cmd }) },
+    }));
+    write(root, "session.jsonl", [{ type: "session_meta", payload: { cwd: root } }, ...calls].map(row => JSON.stringify(row)).join("\n"));
+    const replay = (...options: string[]) => runCli(["replay", file, ...options], { cwd: root }).stdout;
+    expect(replay()).not.toContain("git status");
+    const output = replay("--all");
+    expect(output).toContain("git diff --stat");
+    expect(output).toContain("git status --short  [project: allow-status]");
+    const limited = JSON.parse(replay("--all", "--json", "--lines", "1"));
+    expect(limited.allowedExamples).toEqual([
+      { tool: "bash", example: "git status --short", rule: "allow-status", layer: "project" },
+    ]);
+    expect(limited.byAction).toMatchObject({ allow: 2, deny: 1 });
+    expect(limited.risky).toEqual(expect.arrayContaining([expect.objectContaining({ rule: "git-force-push" })]));
+  });
+});
+
 describe("init, test, explain and rules", () => {
   it("writes a starter policy whose own tests pass", () => {
     const { root } = sandbox();
@@ -168,4 +208,23 @@ describe("exec and shell wrappers", () => {
     expect(no.stdout).not.toContain("a");
     expect(no.stderr).toMatch(/git-force-push/);
   });
+});
+
+it("rejects an invalid audit log limit without emitting a successful JSON result", () => {
+  const { root } = sandbox();
+  for (const limit of ["0", "1.5", "invalid", "9007199254740992"]) {
+    const result = runCli(["log", "--lines", limit, "--json"], { cwd: root });
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("--lines must be a positive whole number");
+  }
+});
+
+
+it.each(["0", "-2", "1.5", "invalid"])("rejects an invalid replay display limit (%s)", (limit) => {
+  const { root } = sandbox({});
+  const result = runCli(["replay", "unused.jsonl", `--lines=${limit}`, "--json"], { cwd: root });
+  expect(result.code).not.toBe(0);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("--lines must be a positive whole number");
 });
